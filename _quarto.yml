@@ -1,0 +1,8 @@
+project:
+  type: website
+  output-dir: docs
+website:
+  title: "Machine Learning Assignment"
+format:
+  html:
+    toc: true

@@ -1,0 +1,342 @@
+---
+title: "Machine Learning Assignment"
+subtitle: "Predicting reported violent crime rates across U.S. communities using machine learning approach"
+author: Caotao Qiu (Genesis)
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: show
+    code-tools: true
+    embed-resources: true
+    theme: cosmo
+execute:
+  echo: true
+  warning: false
+  message: false
+  fig-width: 8
+  fig-height: 4.4
+---
+
+## Purpose
+
+How accurately can community and geographic characteristics predict reported violent crime rates per capita (`ViolentCrimesPerPop`, on UCI's 0–1 scale) for U.S. communities in states left out of model fitting?
+
+Our objectives are to:
+
+1. Import the UCI Communities and Crime dataset and create a state-grouped train/test split.
+2. Compare ordinary least squares (OLS), lasso regression, and a random forest using the same state-grouped cross-validation folds.
+3. Evaluate the three finalized models on the held-out test sample.
+4. Identify the most important predictors in the final random forest using out-of-bag permutation importance.
+
+## 1. Load packages and prepare the data
+
+Install any missing packages once in the R Console:
+
+```r
+install.packages(c("tidyverse", "tidymodels", "glmnet", "ranger", "gt"))
+```
+
+```{r}
+#| label: setup
+
+library(tidyverse)
+library(tidymodels)
+library(gt)
+
+tidymodels_prefer()
+theme_set(theme_minimal(base_size = 12))
+
+metadata <- read_lines("data/communities.names")
+attribute_lines <- grep("^@attribute[[:space:]]+", trimws(metadata),
+                        value = TRUE)
+column_names <- vapply(strsplit(attribute_lines, "[[:space:]]+"),
+                       function(fields) fields[2], character(1))
+
+raw <- read_csv(
+  "data/communities.data",
+  col_names = column_names,
+  na = "?",
+  col_types = cols(
+    .default = col_double(),
+    communityname = col_character()
+  ),
+  show_col_types = FALSE
+)
+
+stopifnot(nrow(raw) == 1994, ncol(raw) == 128,
+          nrow(problems(raw)) == 0)
+
+communities <- raw |>
+  select(state, ViolentCrimesPerPop, population:PctSameState85,
+         LandArea, PopDens, PctUsePubTrans)
+
+stopifnot(!anyNA(communities$state),
+          !anyNA(communities$ViolentCrimesPerPop))
+```
+
+Each row is a U.S. community combining 1990 U.S. Census socio-economic variables with 1995 FBI Uniform Crime Report violent crime rates, scaled to 0–1. The dataset includes **`r nrow(communities)` communities** across **`r n_distinct(communities$state)` states** and **`r ncol(communities) - 2` numeric predictors**.
+
+## 2. Split the data
+
+We allocate approximately 75% of communities to training and reserve the rest for final evaluation, grouping by `state` so that all communities from a given state remain in the same partition.
+
+```{r}
+#| label: split
+
+set.seed(9041)
+crime_split <- group_initial_split(communities, group = state, prop = 0.75)
+train <- training(crime_split)
+test <- testing(crime_split)
+shared_states <- length(intersect(train$state, test$state))
+
+tibble(
+  Partition = c("Training", "Test"),
+  Communities = c(nrow(train), nrow(test)),
+  States = c(n_distinct(train$state), n_distinct(test$state))
+) |>
+  gt()
+```
+
+The split kept states completely separate, with **`r shared_states` states** appearing in both partitions.
+
+## 3. Specify the competing models
+
+### Prepare the predictors
+
+The shared recipe assigns `state` an ID role and applies median imputation, zero-variance removal, linear dependency removal, and normalization to all numeric predictors inside each resampling fold.
+
+```{r}
+#| label: recipe
+
+crime_recipe <- recipe(ViolentCrimesPerPop ~ ., data = train) |>
+  update_role(state, new_role = "id") |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_zv(all_numeric_predictors()) |>
+  step_lincomb(all_numeric_predictors()) |>
+  step_normalize(all_numeric_predictors())
+```
+
+### Specify model workflows
+
+| Model | What it fits | Settings to select |
+|---|---|---|
+| OLS | Additive linear model without a penalty (`lm`) | None |
+| Lasso | Additive linear model with an absolute-coefficient penalty (`glmnet`, `mixture = 1`) | Penalty strength |
+| Random forest | Ensemble of 500 regression trees (`ranger`) | `mtry` and `min_n` |
+
+```{r}
+#| label: workflows
+
+# Use this base workflow for OLS, lasso, and the random forest.
+base_workflow <- workflow() |>
+  add_recipe(crime_recipe)
+
+cv_metrics <- metric_set(rmse)
+test_metrics <- metric_set(rmse, mae)
+
+ols_wf <- base_workflow |>
+  add_model(linear_reg() |> set_engine("lm"))
+
+lasso_wf <- base_workflow |>
+  add_model(
+    linear_reg(penalty = tune(), mixture = 1) |>
+      set_engine("glmnet", standardize = FALSE)
+  )
+
+forest_wf <- base_workflow |>
+  add_model(
+    rand_forest(trees = 500, mtry = tune(), min_n = tune()) |>
+      set_mode("regression") |>
+      set_engine("ranger", seed = 9041)
+  )
+```
+
+## 4. Compare the models using cross-validation
+
+We reset the seed to `9041` and build five state-grouped cross-validation folds balanced by observation count, using the same folds for all three models.
+
+```{r}
+#| label: cv-tuning
+
+set.seed(9041)
+folds <- group_vfold_cv(train, group = state, v = 5, balance = "observations")
+
+# OLS: no hyperparameters to tune
+ols_cv <- fit_resamples(
+  ols_wf,
+  resamples = folds,
+  metrics = cv_metrics
+)
+
+# Lasso: tune the penalty
+lasso_grid <- tibble(penalty = 10^seq(-5, 0, length.out = 20))
+lasso_cv <- tune_grid(
+  lasso_wf,
+  resamples = folds,
+  grid = lasso_grid,
+  metrics = cv_metrics
+)
+
+# Random forest: tune mtry and min_n
+forest_grid <- crossing(
+  mtry = c(10L, 30L, 50L),
+  min_n = c(5L, 20L)
+)
+set.seed(9041)
+forest_cv <- tune_grid(
+  forest_wf,
+  resamples = folds,
+  grid = forest_grid,
+  metrics = cv_metrics
+)
+
+# Select the settings with the lowest mean cross-validated RMSE.
+best_lasso <- select_best(lasso_cv, metric = "rmse")
+best_forest <- select_best(forest_cv, metric = "rmse")
+```
+
+```{r}
+#| label: penalty-plot
+#| fig-alt: "Mean cross-validated RMSE versus lasso penalty on a log10 scale, with a dashed line at the selected penalty."
+
+collect_metrics(lasso_cv) |>
+  filter(.metric == "rmse") |>
+  ggplot(aes(penalty, mean)) +
+  geom_line() +
+  geom_point() +
+  geom_vline(xintercept = best_lasso$penalty, linetype = "dashed") +
+  scale_x_log10() +
+  labs(x = "Lasso penalty (log scale)", y = "Mean cross-validated RMSE")
+```
+
+## 5. Evaluate predictions on the test communities
+
+We finalize the two tuned workflows using their lowest-RMSE settings and evaluate all three models on the held-out test states with `last_fit()`.
+
+```{r}
+#| label: final-evaluation
+
+final_workflows <- list(
+  OLS = ols_wf,
+  Lasso = finalize_workflow(lasso_wf, best_lasso),
+  `Random forest` = finalize_workflow(forest_wf, best_forest)
+)
+
+test_fits <- map(final_workflows, last_fit, split = crime_split, metrics = test_metrics)
+
+cv_summary <- bind_rows(
+  collect_metrics(ols_cv) |> mutate(model = "OLS", settings = "No tuned settings"),
+  collect_metrics(lasso_cv) |>
+    filter(.config == best_lasso$.config) |>
+    mutate(model = "Lasso", settings = sprintf("penalty = %.4g", penalty)),
+  collect_metrics(forest_cv) |>
+    filter(.config == best_forest$.config) |>
+    mutate(model = "Random forest", settings = sprintf("mtry = %d, min_n = %d", mtry, min_n))
+) |>
+  filter(.metric == "rmse") |>
+  select(model, settings, cv_rmse = mean)
+
+test_summary <- test_fits |>
+  map(collect_metrics) |>
+  list_rbind(names_to = "model") |>
+  select(model, .metric, .estimate) |>
+  pivot_wider(names_from = .metric, values_from = .estimate) |>
+  rename(test_rmse = rmse, test_mae = mae)
+
+results_table <- cv_summary |>
+  left_join(test_summary, by = "model") |>
+  mutate(model = factor(model, levels = c("OLS", "Lasso", "Random forest"))) |>
+  arrange(cv_rmse, model)
+
+results_table |>
+  gt() |>
+  fmt_number(columns = c(cv_rmse, test_rmse, test_mae), decimals = 4) |>
+  cols_label(
+    model = "Model",
+    settings = "Selected settings",
+    cv_rmse = "Mean CV RMSE",
+    test_rmse = "Test RMSE",
+    test_mae = "Test MAE"
+  )
+```
+
+```{r}
+#| label: predictions
+#| fig-alt: "Observed versus predicted violent crime rates on the test sample for OLS, lasso, and the random forest."
+
+test_fits |>
+  map(collect_predictions) |>
+  list_rbind(names_to = "model") |>
+  mutate(model = factor(model, levels = c("OLS", "Lasso", "Random forest"))) |>
+  ggplot(aes(.pred, ViolentCrimesPerPop)) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_point(colour = "#4F2683", alpha = 0.5, size = 1.8) +
+  facet_wrap(~ model) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(x = "Predicted violent crime rate (0–1 scale)",
+       y = "Observed violent crime rate (0–1 scale)")
+```
+
+## 6. Interpret the random forest
+
+We refit the final random forest on the full training sample at its selected settings with `importance = "permutation"` in the `ranger` engine to measure out-of-bag permutation importance.
+
+```{r}
+#| label: importance
+#| fig-alt: "Horizontal bar chart of the 10 predictors with the highest out-of-bag permutation importance in the final random forest."
+
+forest_imp <- base_workflow |>
+  add_model(
+    rand_forest(trees = 500, mtry = best_forest$mtry, min_n = best_forest$min_n) |>
+      set_mode("regression") |>
+      set_engine("ranger", importance = "permutation", seed = 9041)
+  ) |>
+  fit(data = train)
+
+forest_engine <- forest_imp |> extract_fit_engine()
+
+importance <- enframe(forest_engine$variable.importance,
+                      name = "predictor", value = "increase") |>
+  arrange(desc(increase))
+
+importance |>
+  slice_head(n = 3) |>
+  gt() |>
+  fmt_number(columns = increase, decimals = 5) |>
+  cols_label(predictor = "Predictor", increase = "Permutation importance (OOB MSE increase)")
+
+importance |>
+  slice_head(n = 10) |>
+  ggplot(aes(increase, fct_reorder(predictor, increase))) +
+  geom_col(fill = "#4F2683") +
+  labs(x = "Increase in out-of-bag MSE", y = NULL)
+```
+
+## 7. Answers to the four questions
+
+```{r}
+#| label: results-values
+#| include: false
+
+cv_winner <- results_table |> slice_min(cv_rmse, n = 1, with_ties = FALSE)
+test_winner <- results_table |> slice_min(test_rmse, n = 1, with_ties = FALSE)
+ols_rmse <- results_table |> filter(model == "OLS") |> pull(test_rmse)
+rmse_gain <- max(0, ols_rmse - test_winner$test_rmse)
+```
+
+1. **Did the split keep states together?** **`r if (shared_states == 0) "Yes." else "No."`** The training partition has **`r nrow(train)` communities across `r n_distinct(train$state)` states**, the test partition has **`r nrow(test)` communities across `r n_distinct(test$state)` states**, and **`r shared_states` states** occur in both partitions.
+2. **What did cross-validation select?** As shown in the three-row table in Section 5, **`r as.character(cv_winner$model)`** had the lowest mean CV RMSE (`r sprintf("%.4f", cv_winner$cv_rmse)`). Selected settings were `penalty =` `r sprintf("%.4g", best_lasso$penalty)` for lasso and `mtry =` `r best_forest$mtry`, `min_n =` `r best_forest$min_n` for the random forest (none for OLS).
+3. **Did the CV winner also win on the test set?** **`r if (as.character(cv_winner$model) == as.character(test_winner$model)) "Yes." else "No."`** **`r as.character(test_winner$model)`** achieved the lowest test RMSE (`r sprintf("%.4f", test_winner$test_rmse)`), which was **`r sprintf("%.4f", rmse_gain)` points lower** than OLS (`r sprintf("%.4f", ols_rmse)`).
+4. **Which three predictors were most important in the final random forest?** In descending order of out-of-bag permutation importance, the top three predictors were **`r importance$predictor[1]`** (`r sprintf("%.5f", importance$increase[1])`), **`r importance$predictor[2]`** (`r sprintf("%.5f", importance$increase[2])`), and **`r importance$predictor[3]`** (`r sprintf("%.5f", importance$increase[3])`).
+
+### Data citation
+
+Redmond, M. (2009). *Communities and Crime* [Dataset]. UCI Machine Learning Repository (CC BY 4.0). https://doi.org/10.24432/C53W3X. Data integrated from the 1990 U.S. Census, 1990 LEMAS survey, and 1995 FBI Uniform Crime Report; related methodology described in Redmond, M. A., & Baveja, A. (2002), *European Journal of Operational Research*, 141, 660–678.
+
+```{r}
+#| label: session
+#| code-fold: true
+
+sessionInfo()
+```
